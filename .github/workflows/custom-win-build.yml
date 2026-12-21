@@ -2,6 +2,9 @@
 name: Custom Windows Build (Temp)
 
 on:
+  push:
+    branches:
+      - feat/traffic-stats
   workflow_dispatch:
 
 permissions:
