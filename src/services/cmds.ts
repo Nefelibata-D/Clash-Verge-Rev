@@ -503,3 +503,18 @@ export async function checkMediaUnlock(onComplete: Channel<UnlockItem>) {
 export async function checkMediaUnlockItem(name: string) {
   return commands.checkMediaUnlockItem(name)
 }
+
+export async function getTrafficStatsSnapshot() {
+  return commands.getTrafficStatsSnapshot()
+}
+
+export async function saveTrafficNodeCycleRuleCmd(
+  nodeName: string,
+  resetDay: number | null,
+) {
+  return commands.saveTrafficNodeCycleRule(nodeName, resetDay)
+}
+
+export async function clearTrafficStatsCmd(clearCycleRules = false) {
+  return commands.clearTrafficStats(clearCycleRules)
+}

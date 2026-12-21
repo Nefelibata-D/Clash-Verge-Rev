@@ -184,9 +184,37 @@ export const commands = {
     }),
   checkMediaUnlockItem: (name: string) =>
     __TAURI_INVOKE<UnlockItem_Serialize>('check_media_unlock_item', { name }),
+  getTrafficStatsSnapshot: () =>
+    __TAURI_INVOKE<TrafficStatsSnapshot>('get_traffic_stats_snapshot'),
+  saveTrafficNodeCycleRule: (nodeName: string, resetDay: number | null) =>
+    __TAURI_INVOKE<null>('save_traffic_node_cycle_rule', {
+      nodeName,
+      resetDay,
+    }),
+  clearTrafficStats: (clearCycleRules: boolean | null) =>
+    __TAURI_INVOKE<null>('clear_traffic_stats', { clearCycleRules }),
 }
 
 /* Types */
+export type NodeCycleRuleDto = {
+  nodeName: string
+  resetDay: number | null
+}
+
+export type TrafficSampleDto = {
+  hourTs: number
+  nodeName: string
+  processName: string
+  processPath: string
+  upload: number
+  download: number
+}
+
+export type TrafficStatsSnapshot = {
+  samples: TrafficSampleDto[]
+  cycleRules: NodeCycleRuleDto[]
+}
+
 export type AutoProxy = {
   enable: boolean
   url: string

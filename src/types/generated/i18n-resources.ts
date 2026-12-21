@@ -251,6 +251,7 @@ export interface TranslationResources {
             proxies: string
             rules: string
             settings: string
+            trafficStats: string
             unlock: string
           }
         }

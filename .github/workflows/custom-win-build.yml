@@ -1,0 +1,69 @@
+# TEMPORARY WORKFLOW: remove before merging into main
+name: Custom Windows Build (Temp)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+  HUSKY: 0
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-rust-custom'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.0'
+          cache: 'pnpm'
+
+      - name: Install dependencies & prebuild
+        run: |
+          pnpm i
+          pnpm run prebuild x86_64-pc-windows-msvc
+
+      - name: Frontend & Rust checks
+        run: |
+          pnpm typecheck
+          pnpm lint
+          pnpm arch:check
+          cargo test --manifest-path src-tauri/Cargo.toml --lib core::traffic_stats::tests -- --nocapture
+
+      - name: Build Windows NSIS installer
+        env:
+          NODE_OPTIONS: '--max-old-space-size=4096'
+        run: pnpm tauri build --target x86_64-pc-windows-msvc -b nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Upload Windows Installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: clash-verge-windows-x64-nsis
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: error

@@ -1,0 +1,585 @@
+use crate::core::handle;
+use crate::process::AsyncHandler;
+use crate::utils::dirs;
+use anyhow::{Context, Result};
+use clash_verge_logging::{Type, logging};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri_plugin_mihomo::models::WsConnectionId;
+use tokio::sync::mpsc;
+
+const TRAFFIC_STATS_FILENAME: &str = "traffic_stats.json";
+const FLUSH_INTERVAL: Duration = Duration::from_secs(300);
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const STALE_TIMEOUT: Duration = Duration::from_secs(15);
+const RETENTION_DAYS: i64 = 90;
+const HOUR_MS: i64 = 3_600_000;
+const WS_BUFFER_SIZE: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficSampleDto {
+    pub hour_ts: f64,
+    pub node_name: String,
+    pub process_name: String,
+    pub process_path: String,
+    pub upload: f64,
+    pub download: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCycleRuleDto {
+    pub node_name: String,
+    pub reset_day: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficStatsSnapshot {
+    pub samples: Vec<TrafficSampleDto>,
+    pub cycle_rules: Vec<NodeCycleRuleDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BucketKey {
+    hour_ts: i64,
+    node_name: String,
+    process_name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BucketTotals {
+    upload: u64,
+    download: u64,
+    process_path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct PersistedStatsFile {
+    version: u32,
+    samples: Vec<PersistedSample>,
+    cycle_rules: HashMap<String, u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSample {
+    h: i64,
+    n: String,
+    p: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pp: String,
+    u: u64,
+    d: u64,
+}
+
+#[derive(Default)]
+struct StoreState {
+    buckets: HashMap<BucketKey, BucketTotals>,
+    cycle_rules: HashMap<String, u32>,
+    dirty: bool,
+}
+
+struct TrafficStatsManager {
+    state: RwLock<StoreState>,
+    file_path: Option<PathBuf>,
+    started: AtomicBool,
+}
+
+#[derive(Deserialize)]
+struct ConnectionsWsPayload {
+    #[serde(default)]
+    connections: Option<Vec<WsConnectionItem>>,
+}
+
+#[derive(Deserialize)]
+struct WsConnectionItem {
+    id: String,
+    #[serde(default)]
+    upload: u64,
+    #[serde(default)]
+    download: u64,
+    #[serde(default)]
+    chains: Vec<String>,
+    #[serde(default)]
+    metadata: WsConnectionMetadata,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct WsConnectionMetadata {
+    #[serde(default)]
+    process: String,
+    #[serde(default)]
+    process_path: String,
+}
+
+static MANAGER: OnceLock<TrafficStatsManager> = OnceLock::new();
+
+fn manager() -> &'static TrafficStatsManager {
+    MANAGER.get_or_init(|| {
+        let file_path = dirs::app_home_dir()
+            .ok()
+            .map(|dir| dir.join(TRAFFIC_STATS_FILENAME));
+        let initial = file_path
+            .as_deref()
+            .and_then(|path| load_from_disk(path).ok())
+            .unwrap_or_default();
+        TrafficStatsManager {
+            state: RwLock::new(initial),
+            file_path,
+            started: AtomicBool::new(false),
+        }
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+const fn align_to_hour(ts_ms: i64) -> i64 {
+    ts_ms - ts_ms.rem_euclid(HOUR_MS)
+}
+
+fn resolve_process_name(meta: &WsConnectionMetadata) -> String {
+    let trimmed = meta.process.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let path_trimmed = meta.process_path.trim();
+    if !path_trimmed.is_empty()
+        && let Some(file_name) = Path::new(path_trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+    {
+        return file_name.trim().to_owned();
+    }
+    "Unknown".to_owned()
+}
+
+fn resolve_node_name(chains: &[String]) -> String {
+    chains
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("DIRECT")
+        .to_owned()
+}
+
+fn load_from_disk(path: &Path) -> Result<StoreState> {
+    if !path.exists() {
+        return Ok(StoreState::default());
+    }
+    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let persisted: PersistedStatsFile =
+        serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))?;
+
+    let mut state = StoreState {
+        buckets: HashMap::with_capacity(persisted.samples.len()),
+        cycle_rules: persisted.cycle_rules,
+        dirty: false,
+    };
+
+    for item in persisted.samples {
+        let key = BucketKey {
+            hour_ts: item.h,
+            node_name: item.n,
+            process_name: item.p,
+        };
+        let entry = state.buckets.entry(key).or_default();
+        entry.upload = entry.upload.saturating_add(item.u);
+        entry.download = entry.download.saturating_add(item.d);
+        if entry.process_path.is_empty() && !item.pp.is_empty() {
+            entry.process_path = item.pp;
+        }
+    }
+
+    Ok(state)
+}
+
+fn write_atomic(path: &Path, persisted: &PersistedStatsFile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    let json = serde_json::to_vec(persisted)?;
+    fs::write(&tmp_path, json)?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+impl TrafficStatsManager {
+    fn record_snapshot(&self, items: &[WsConnectionItem], prev_conns: &mut HashMap<String, (u64, u64)>, ts_ms: i64) {
+        let hour_ts = align_to_hour(ts_ms);
+        let mut seen_ids = HashSet::with_capacity(items.len());
+        let mut deltas: Vec<(BucketKey, u64, u64, String)> = Vec::new();
+
+        for item in items {
+            seen_ids.insert(item.id.clone());
+            let (prev_up, prev_down) = prev_conns.get(&item.id).copied().unwrap_or((0, 0));
+            let delta_up = item.upload.saturating_sub(prev_up);
+            let delta_down = item.download.saturating_sub(prev_down);
+            prev_conns.insert(item.id.clone(), (item.upload, item.download));
+
+            if delta_up == 0 && delta_down == 0 {
+                continue;
+            }
+
+            let key = BucketKey {
+                hour_ts,
+                node_name: resolve_node_name(&item.chains),
+                process_name: resolve_process_name(&item.metadata),
+            };
+            deltas.push((key, delta_up, delta_down, item.metadata.process_path.clone()));
+        }
+
+        // Remove closed connections so tracking map stays bounded
+        prev_conns.retain(|id, _| seen_ids.contains(id));
+
+        if deltas.is_empty() {
+            return;
+        }
+
+        let mut state = self.state.write();
+        for (key, delta_up, delta_down, process_path) in deltas {
+            let entry = state.buckets.entry(key).or_default();
+            entry.upload = entry.upload.saturating_add(delta_up);
+            entry.download = entry.download.saturating_add(delta_down);
+            if entry.process_path.is_empty() && !process_path.is_empty() {
+                entry.process_path = process_path;
+            }
+        }
+        state.dirty = true;
+    }
+
+    fn flush_if_dirty(&self) {
+        let Some(path) = self.file_path.as_deref() else {
+            return;
+        };
+
+        let cutoff = align_to_hour(now_ms()) - RETENTION_DAYS * 24 * HOUR_MS;
+        let payload = {
+            let mut state = self.state.write();
+            if !state.dirty {
+                return;
+            }
+            state.buckets.retain(|k, _| k.hour_ts >= cutoff);
+
+            let samples = state
+                .buckets
+                .iter()
+                .map(|(k, v)| PersistedSample {
+                    h: k.hour_ts,
+                    n: k.node_name.clone(),
+                    p: k.process_name.clone(),
+                    pp: v.process_path.clone(),
+                    u: v.upload,
+                    d: v.download,
+                })
+                .collect();
+
+            let persisted = PersistedStatsFile {
+                version: 1,
+                samples,
+                cycle_rules: state.cycle_rules.clone(),
+            };
+            state.dirty = false;
+            persisted
+        };
+
+        if let Err(err) = write_atomic(path, &payload) {
+            logging!(warn, Type::System, "写入本地流量统计文件失败: {err:#}");
+            self.state.write().dirty = true;
+        }
+    }
+
+    fn snapshot(&self) -> TrafficStatsSnapshot {
+        let state = self.state.read();
+        let samples = state
+            .buckets
+            .iter()
+            .map(|(k, v)| TrafficSampleDto {
+                hour_ts: k.hour_ts as f64,
+                node_name: k.node_name.clone(),
+                process_name: k.process_name.clone(),
+                process_path: v.process_path.clone(),
+                upload: v.upload as f64,
+                download: v.download as f64,
+            })
+            .collect();
+
+        let cycle_rules = state
+            .cycle_rules
+            .iter()
+            .map(|(node_name, &day)| NodeCycleRuleDto {
+                node_name: node_name.clone(),
+                reset_day: Some(day),
+            })
+            .collect();
+        drop(state);
+
+        TrafficStatsSnapshot { samples, cycle_rules }
+    }
+
+    fn save_cycle_rule(&self, node_name: String, reset_day: Option<u32>) -> Result<()> {
+        let trimmed = node_name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("node_name cannot be empty");
+        }
+        if let Some(day) = reset_day
+            && !(1..=28).contains(&day)
+        {
+            anyhow::bail!("reset_day must be within 1..=28");
+        }
+
+        {
+            let mut state = self.state.write();
+            match reset_day {
+                Some(day) => {
+                    state.cycle_rules.insert(trimmed.to_owned(), day);
+                }
+                None => {
+                    state.cycle_rules.remove(trimmed);
+                }
+            }
+            state.dirty = true;
+        }
+        self.flush_if_dirty();
+        Ok(())
+    }
+
+    fn clear_records(&self, clear_cycle_rules: bool) {
+        {
+            let mut state = self.state.write();
+            state.buckets.clear();
+            if clear_cycle_rules {
+                state.cycle_rules.clear();
+            }
+            state.dirty = true;
+        }
+        self.flush_if_dirty();
+    }
+}
+
+pub fn start() {
+    let mgr = manager();
+    if mgr.started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    AsyncHandler::spawn(|| async {
+        run_collector_loop().await;
+    });
+}
+
+pub fn flush_on_exit() {
+    if let Some(mgr) = MANAGER.get() {
+        mgr.flush_if_dirty();
+    }
+}
+
+pub fn get_snapshot() -> TrafficStatsSnapshot {
+    manager().snapshot()
+}
+
+pub fn save_node_cycle_rule(node_name: String, reset_day: Option<u32>) -> Result<()> {
+    manager().save_cycle_rule(node_name, reset_day)
+}
+
+pub fn clear_records(clear_cycle_rules: bool) {
+    manager().clear_records(clear_cycle_rules);
+}
+
+async fn connect_connections_ws() -> Result<(WsConnectionId, mpsc::Receiver<Vec<WsConnectionItem>>)> {
+    let (tx, rx) = mpsc::channel::<Vec<WsConnectionItem>>(WS_BUFFER_SIZE);
+    let conn_id = handle::Handle::mihomo()
+        .ws_connections({
+            let tx = tx.clone();
+            move |message| {
+                if let Ok(payload) = serde_json::from_slice::<ConnectionsWsPayload>(&message)
+                    && let Some(items) = payload.connections
+                {
+                    let _ = tx.try_send(items);
+                }
+            }
+        })
+        .await?;
+    drop(tx);
+    Ok((conn_id, rx))
+}
+
+async fn run_collector_loop() {
+    let mgr = manager();
+    let mut prev_conns: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume immediate initial tick
+    flush_tick.tick().await;
+
+    while !handle::Handle::global().is_exiting() {
+        let (conn_id, mut rx) = match connect_connections_ws().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                logging!(debug, Type::System, "流量统计连接 Mihomo 失败，稍后重试: {err}");
+                tokio::time::sleep(RECONNECT_DELAY).await;
+                continue;
+            }
+        };
+
+        let stale = tokio::time::sleep(STALE_TIMEOUT);
+        tokio::pin!(stale);
+
+        loop {
+            if handle::Handle::global().is_exiting() {
+                break;
+            }
+
+            tokio::select! {
+                maybe_items = rx.recv() => {
+                    match maybe_items {
+                        Some(items) => {
+                            stale.as_mut().reset(tokio::time::Instant::now() + STALE_TIMEOUT);
+                            mgr.record_snapshot(&items, &mut prev_conns, now_ms());
+                        }
+                        None => break,
+                    }
+                }
+                _ = flush_tick.tick() => {
+                    mgr.flush_if_dirty();
+                }
+                _ = &mut stale => {
+                    logging!(debug, Type::System, "流量统计连接流超时，准备重连");
+                    break;
+                }
+            }
+        }
+
+        if let Err(err) = handle::Handle::mihomo().disconnect(conn_id, Some(1000)).await {
+            logging!(debug, Type::System, "断开流量统计 WebSocket 失败: {err}");
+        }
+        if handle::Handle::global().is_exiting() {
+            break;
+        }
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+
+    mgr.flush_if_dirty();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        StoreState, TrafficStatsManager, WsConnectionItem, WsConnectionMetadata, load_from_disk, now_ms,
+    };
+    use parking_lot::RwLock;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn accumulates_deltas_without_double_counting() {
+        let mgr = TrafficStatsManager {
+            state: RwLock::new(StoreState::default()),
+            file_path: None,
+            started: AtomicBool::new(false),
+        };
+        let mut prev = HashMap::new();
+        let ts = 1_766_300_123_000;
+
+        let snap1 = vec![WsConnectionItem {
+            id: "c1".into(),
+            upload: 100,
+            download: 500,
+            chains: vec!["HK-01".into(), "Proxy".into()],
+            metadata: WsConnectionMetadata {
+                process: "chrome.exe".into(),
+                process_path: "C:\\chrome.exe".into(),
+            },
+        }];
+        mgr.record_snapshot(&snap1, &mut prev, ts);
+
+        let snap2 = vec![WsConnectionItem {
+            id: "c1".into(),
+            upload: 140,
+            download: 800,
+            chains: vec!["HK-01".into(), "Proxy".into()],
+            metadata: WsConnectionMetadata {
+                process: "chrome.exe".into(),
+                process_path: "C:\\chrome.exe".into(),
+            },
+        }];
+        mgr.record_snapshot(&snap2, &mut prev, ts + 1000);
+
+        let view = mgr.snapshot();
+        assert_eq!(view.samples.len(), 1);
+        assert_eq!(view.samples[0].node_name, "HK-01");
+        assert_eq!(view.samples[0].process_name, "chrome.exe");
+        assert_eq!(view.samples[0].upload as u64, 140);
+        assert_eq!(view.samples[0].download as u64, 800);
+
+        // Clearing records should not double-count already-transferred bytes on next tick
+        mgr.clear_records(false);
+        assert!(mgr.snapshot().samples.is_empty());
+
+        let snap3 = vec![WsConnectionItem {
+            id: "c1".into(),
+            upload: 200,
+            download: 900,
+            chains: vec!["HK-01".into(), "Proxy".into()],
+            metadata: WsConnectionMetadata {
+                process: "chrome.exe".into(),
+                process_path: "C:\\chrome.exe".into(),
+            },
+        }];
+        mgr.record_snapshot(&snap3, &mut prev, ts + 2000);
+
+        let view_after = mgr.snapshot();
+        assert_eq!(view_after.samples.len(), 1);
+        assert_eq!(view_after.samples[0].upload as u64, 60);
+        assert_eq!(view_after.samples[0].download as u64, 100);
+    }
+
+    #[test]
+    fn persists_and_reloads_atomically() {
+        let dir = std::env::temp_dir().join(format!("clash-verge-traffic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+
+        let mgr = TrafficStatsManager {
+            state: RwLock::new(StoreState::default()),
+            file_path: Some(path.clone()),
+            started: AtomicBool::new(false),
+        };
+        let mut prev = HashMap::new();
+        mgr.record_snapshot(
+            &[WsConnectionItem {
+                id: "c1".into(),
+                upload: 50,
+                download: 200,
+                chains: vec!["JP-02".into()],
+                metadata: WsConnectionMetadata {
+                    process: "Cursor.exe".into(),
+                    process_path: String::new(),
+                },
+            }],
+            &mut prev,
+            now_ms(),
+        );
+        mgr.save_cycle_rule("JP-02".into(), Some(15)).unwrap();
+
+        let reloaded = load_from_disk(&path).unwrap();
+        assert_eq!(reloaded.buckets.len(), 1);
+        assert_eq!(reloaded.cycle_rules.get("JP-02").copied(), Some(15));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
