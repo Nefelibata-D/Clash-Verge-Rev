@@ -19,11 +19,13 @@ const TRAFFIC_STATS_FILENAME: &str = "traffic_stats.json";
 const NODE_RESET_DAYS_COMMENT_PREFIX: &str = "# x-node-reset-days:";
 const HEADER_SCAN_MAX_LINES: usize = 20;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(300);
+const TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const STALE_TIMEOUT: Duration = Duration::from_secs(15);
 const RETENTION_DAYS: i64 = 90;
 const HOUR_MS: i64 = 3_600_000;
 const WS_BUFFER_SIZE: usize = 8;
+const MAX_NODE_RESOLVE_HOPS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +242,111 @@ fn read_subscription_reset_days(profile_path: Option<&Path>) -> HashMap<String, 
     parse_node_reset_days_header(BufReader::new(file))
 }
 
+#[derive(Default)]
+struct NodeTopology {
+    dialer_proxy: HashMap<String, String>,
+    group_now: HashMap<String, String>,
+}
+
+impl NodeTopology {
+    fn resolve(&self, raw_node: &str) -> String {
+        let mut current = raw_node;
+        let mut visited: HashSet<&str> = HashSet::new();
+
+        for _ in 0..MAX_NODE_RESOLVE_HOPS {
+            if !visited.insert(current) {
+                break;
+            }
+            if let Some(next) = self.dialer_proxy.get(current) {
+                current = next.as_str();
+                continue;
+            }
+            if let Some(next) = self.group_now.get(current) {
+                current = next.as_str();
+                continue;
+            }
+            break;
+        }
+
+        current.to_owned()
+    }
+}
+
+#[derive(Deserialize)]
+struct ProfileProxiesDoc {
+    #[serde(default)]
+    proxies: Vec<ProfileProxyDialer>,
+}
+
+#[derive(Deserialize)]
+struct ProfileProxyDialer {
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "dialer-proxy", default)]
+    dialer_proxy: String,
+}
+
+fn parse_dialer_proxy_map(yaml_content: &str) -> HashMap<String, String> {
+    let Ok(doc) = serde_yaml_ng::from_str::<ProfileProxiesDoc>(yaml_content) else {
+        return HashMap::new();
+    };
+    doc.proxies
+        .into_iter()
+        .filter_map(|item| {
+            let name = item.name.trim();
+            let dialer = item.dialer_proxy.trim();
+            if name.is_empty() || dialer.is_empty() {
+                return None;
+            }
+            Some((name.to_owned(), dialer.to_owned()))
+        })
+        .collect()
+}
+
+async fn resolve_current_profile_path() -> Option<PathBuf> {
+    let profiles = crate::config::Config::profiles().await.data_arc();
+    profiles
+        .current
+        .as_ref()
+        .and_then(|current| {
+            profiles
+                .items
+                .as_ref()?
+                .iter()
+                .find(|item| item.uid.as_ref() == Some(current))
+        })
+        .and_then(|item| item.file.as_deref())
+        .and_then(|file| dirs::app_profiles_dir().ok().map(|dir| dir.join(file)))
+}
+
+async fn load_node_topology() -> NodeTopology {
+    let dialer_proxy = match resolve_current_profile_path().await {
+        Some(path) => fs::read_to_string(&path)
+            .map_or_else(|_| HashMap::new(), |content| parse_dialer_proxy_map(&content)),
+        None => HashMap::new(),
+    };
+
+    let group_now = match handle::Handle::mihomo().get_proxies().await {
+        Ok(proxies) => proxies
+            .proxies
+            .into_iter()
+            .filter_map(|(name, proxy)| {
+                let now = proxy.now?.trim().to_owned();
+                if now.is_empty() {
+                    return None;
+                }
+                Some((name, now))
+            })
+            .collect(),
+        Err(_) => HashMap::new(),
+    };
+
+    NodeTopology {
+        dialer_proxy,
+        group_now,
+    }
+}
+
 fn load_from_disk(path: &Path) -> Result<StoreState> {
     if !path.exists() {
         return Ok(StoreState::default());
@@ -283,7 +390,13 @@ fn write_atomic(path: &Path, persisted: &PersistedStatsFile) -> Result<()> {
 }
 
 impl TrafficStatsManager {
-    fn record_snapshot(&self, items: &[WsConnectionItem], prev_conns: &mut HashMap<String, (u64, u64)>, ts_ms: i64) {
+    fn record_snapshot(
+        &self,
+        items: &[WsConnectionItem],
+        prev_conns: &mut HashMap<String, (u64, u64)>,
+        topology: &NodeTopology,
+        ts_ms: i64,
+    ) {
         let hour_ts = align_to_hour(ts_ms);
         let mut seen_ids = HashSet::with_capacity(items.len());
         let mut deltas: Vec<(BucketKey, u64, u64, String)> = Vec::new();
@@ -299,9 +412,10 @@ impl TrafficStatsManager {
                 continue;
             }
 
+            let raw_node = resolve_node_name(&item.chains);
             let key = BucketKey {
                 hour_ts,
-                node_name: resolve_node_name(&item.chains),
+                node_name: topology.resolve(&raw_node),
                 process_name: resolve_process_name(&item.metadata),
             };
             deltas.push((key, delta_up, delta_down, item.metadata.process_path.clone()));
@@ -457,21 +571,7 @@ pub fn flush_on_exit() {
 }
 
 pub async fn get_snapshot() -> TrafficStatsSnapshot {
-    let profiles = crate::config::Config::profiles().await.data_arc();
-    let profile_path = profiles
-        .current
-        .as_ref()
-        .and_then(|current| {
-            profiles
-                .items
-                .as_ref()?
-                .iter()
-                .find(|item| item.uid.as_ref() == Some(current))
-        })
-        .and_then(|item| item.file.as_deref())
-        .and_then(|file| dirs::app_profiles_dir().ok().map(|dir| dir.join(file)));
-    drop(profiles);
-
+    let profile_path = resolve_current_profile_path().await;
     let defaults = read_subscription_reset_days(profile_path.as_deref());
     manager().snapshot_with_defaults(defaults)
 }
@@ -505,10 +605,14 @@ async fn connect_connections_ws() -> Result<(WsConnectionId, mpsc::Receiver<Vec<
 async fn run_collector_loop() {
     let mgr = manager();
     let mut prev_conns: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut topology = load_node_topology().await;
     let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume immediate initial tick
     flush_tick.tick().await;
+
+    let mut topology_tick = tokio::time::interval(TOPOLOGY_REFRESH_INTERVAL);
+    topology_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    topology_tick.tick().await;
 
     while !handle::Handle::global().is_exiting() {
         let (conn_id, mut rx) = match connect_connections_ws().await {
@@ -520,6 +624,7 @@ async fn run_collector_loop() {
             }
         };
 
+        topology = load_node_topology().await;
         let stale = tokio::time::sleep(STALE_TIMEOUT);
         tokio::pin!(stale);
 
@@ -533,10 +638,13 @@ async fn run_collector_loop() {
                     match maybe_items {
                         Some(items) => {
                             stale.as_mut().reset(tokio::time::Instant::now() + STALE_TIMEOUT);
-                            mgr.record_snapshot(&items, &mut prev_conns, now_ms());
+                            mgr.record_snapshot(&items, &mut prev_conns, &topology, now_ms());
                         }
                         None => break,
                     }
+                }
+                _ = topology_tick.tick() => {
+                    topology = load_node_topology().await;
                 }
                 _ = flush_tick.tick() => {
                     mgr.flush_if_dirty();
@@ -563,7 +671,8 @@ async fn run_collector_loop() {
 #[cfg(test)]
 mod tests {
     use super::{
-        StoreState, TrafficStatsManager, WsConnectionItem, WsConnectionMetadata, load_from_disk, now_ms,
+        NodeTopology, StoreState, TrafficStatsManager, WsConnectionItem, WsConnectionMetadata, load_from_disk, now_ms,
+        parse_dialer_proxy_map,
     };
     use parking_lot::RwLock;
     use std::collections::HashMap;
@@ -578,6 +687,7 @@ mod tests {
             started: AtomicBool::new(false),
         };
         let mut prev = HashMap::new();
+        let topology = NodeTopology::default();
         let ts = 1_766_300_123_000;
 
         let snap1 = vec![WsConnectionItem {
@@ -591,7 +701,7 @@ mod tests {
                 ..WsConnectionMetadata::default()
             },
         }];
-        mgr.record_snapshot(&snap1, &mut prev, ts);
+        mgr.record_snapshot(&snap1, &mut prev, &topology, ts);
 
         let snap2 = vec![WsConnectionItem {
             id: "c1".into(),
@@ -604,7 +714,7 @@ mod tests {
                 ..WsConnectionMetadata::default()
             },
         }];
-        mgr.record_snapshot(&snap2, &mut prev, ts + 1000);
+        mgr.record_snapshot(&snap2, &mut prev, &topology, ts + 1000);
 
         let view = mgr.snapshot_with_defaults(HashMap::new());
         assert_eq!(view.samples.len(), 1);
@@ -628,7 +738,7 @@ mod tests {
                 ..WsConnectionMetadata::default()
             },
         }];
-        mgr.record_snapshot(&snap3, &mut prev, ts + 2000);
+        mgr.record_snapshot(&snap3, &mut prev, &topology, ts + 2000);
 
         let view_after = mgr.snapshot_with_defaults(HashMap::new());
         assert_eq!(view_after.samples.len(), 1);
@@ -648,6 +758,7 @@ mod tests {
             started: AtomicBool::new(false),
         };
         let mut prev = HashMap::new();
+        let topology = NodeTopology::default();
         mgr.record_snapshot(
             &[WsConnectionItem {
                 id: "c1".into(),
@@ -661,6 +772,7 @@ mod tests {
                 },
             }],
             &mut prev,
+            &topology,
             now_ms(),
         );
         mgr.save_cycle_rule("JP-02".into(), Some(15)).unwrap();
@@ -694,5 +806,36 @@ mod tests {
             .collect();
         assert_eq!(map.get("JP-Reality-dzc").copied().flatten(), Some(5));
         assert_eq!(map.get("US-Reality").copied().flatten(), Some(28));
+    }
+
+    #[test]
+    fn resolves_chained_dialer_proxy_and_group_now_with_cycle_guard() {
+        let yaml = "\
+proxies:
+  - name: cliproxy
+    type: socks5
+    dialer-proxy: JP-Group
+  - name: JP-Cloudflare
+    type: vless
+  - name: loop-a
+    type: socks5
+    dialer-proxy: loop-b
+  - name: loop-b
+    type: socks5
+    dialer-proxy: loop-a
+";
+        let dialer_proxy = parse_dialer_proxy_map(yaml);
+        let mut group_now = HashMap::new();
+        group_now.insert("JP-Group".to_owned(), "JP-Cloudflare".to_owned());
+
+        let topology = NodeTopology {
+            dialer_proxy,
+            group_now,
+        };
+        assert_eq!(topology.resolve("cliproxy"), "JP-Cloudflare");
+        assert_eq!(topology.resolve("JP-Cloudflare"), "JP-Cloudflare");
+        // Cycle guard should terminate cleanly without infinite loop
+        let resolved_loop = topology.resolve("loop-a");
+        assert!(resolved_loop == "loop-a" || resolved_loop == "loop-b");
     }
 }
