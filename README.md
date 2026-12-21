@@ -29,7 +29,7 @@ Debian/Ubuntu 系统可用 `sudo apt install ./安装包.deb` 安装；需要系
 
 ## 版本与打包
 
-当前定制发布版本为 `v2.5.10.4`，源码基础版本保持 `2.5.10`。推送四段版本标签触发 [Release Plus](.github/workflows/release-plus.yml)，CI 将应用内部版本统一设为 `2.5.10-4`，构建 Windows NSIS 和 Linux DEB 安装包。
+当前定制发布版本为 `v2.6.0.1`，源码基础版本保持 `2.6.0`。推送四段版本标签触发 [Release Plus](.github/workflows/release-plus.yml)，CI 将应用内部版本统一设为 `2.6.0-1`，构建 Windows NSIS 和 Linux DEB 安装包。
 
 打包时从 `Nefelibata-D/Mihomo` 的最新 Release 获取普通内核和诊断 beta 内核。仅提交代码或创建本地标签不会触发打包，需要推送发布标签。
 
@@ -43,9 +43,7 @@ pnpm prebuild
 pnpm dev
 ```
 
-`pnpm prebuild` 从定制 Mihomo 仓库下载内核，需要存在对应 Release 资产。`pnpm dev` 还需要同级的 `clash-verge-service-ipc` 开发源码，具体要求见贡献指南。只调试前端可运行 `pnpm web:dev`。
-
-`pnpm dev:service` 用于安装或更新隔离的开发服务；`pnpm dev:sidecar` 强制使用 Sidecar 模式。构建或类型检查成功不等于实际代理连接已验收。
+`pnpm prebuild` 从定制 Mihomo 仓库下载内核，需要存在对应 Release 资产。`pnpm dev` 以调试模式启动桌面端（已安装系统服务则复用，否则使用 Sidecar 模式，配置保存在隔离的 `.dev` 应用数据目录）。只调试前端可运行 `pnpm web:dev`。构建或类型检查成功不等于实际代理连接已验收。
 
 ## Git 与同步上游
 

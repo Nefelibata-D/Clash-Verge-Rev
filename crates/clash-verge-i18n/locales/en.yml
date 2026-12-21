@@ -31,7 +31,6 @@ notifications:
     body: Clash Verge is about to exit.
   updateReady:
     coreTitle: Mihomo Update
-    title: Clash Verge Update
     body: A new version (v{version}) has been downloaded and is ready to install.
     installNow: Install Now
     later: Later

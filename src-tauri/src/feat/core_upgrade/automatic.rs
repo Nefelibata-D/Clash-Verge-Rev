@@ -110,7 +110,7 @@ pub(crate) async fn cleanup() -> Result<()> {
     for &core in IVerge::VALID_CLASH_CORES {
         let target = managed_core_path(core)?;
         remove(&pending(core)?.with_extension("downloading"))?;
-        if config.auto_check_core_update != Some(true) || core != selected {
+        if config.auto_check_core_update != Some(true) || selected != core {
             remove(&pending(core)?)?;
         }
         let Some(directory) = target.parent() else { continue };
@@ -211,7 +211,7 @@ async fn on_startup(app: &tauri::AppHandle) -> Result<()> {
         return remove(&cached);
     }
     let title = clash_verge_i18n::t!("notifications.updateReady.coreTitle");
-    if !SilentUpdater::ask_user_to_install(app, latest.trim_start_matches('v'), &title).await {
+    if !ask_user_to_install(app, latest.trim_start_matches('v'), &title).await {
         return Ok(());
     }
     let _lock = UPGRADE_LOCK.lock().await;
@@ -229,8 +229,30 @@ async fn on_startup(app: &tauri::AppHandle) -> Result<()> {
     }
     .await;
     if let Err(error) = result {
-        Handle::notice(NoticeStatus::Info, format!("Mihomo {latest}: {error:#}"));
+        Handle::notice(NoticeStatus::UpdateFailed, format!("Mihomo {latest}: {error:#}"));
         return Err(error);
     }
     remove(&cached)
+}
+
+async fn ask_user_to_install(app_handle: &tauri::AppHandle, version: &str, title: &str) -> bool {
+    use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
+
+    let body = clash_verge_i18n::t!("notifications.updateReady.body").replace("{version}", version);
+    let install_now = clash_verge_i18n::t!("notifications.updateReady.installNow").into_owned();
+    let later = clash_verge_i18n::t!("notifications.updateReady.later").into_owned();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    app_handle
+        .dialog()
+        .message(body)
+        .title(title)
+        .buttons(MessageDialogButtons::OkCancelCustom(install_now, later))
+        .kind(MessageDialogKind::Info)
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+
+    rx.await.unwrap_or(false)
 }
