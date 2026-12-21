@@ -31,9 +31,19 @@ function ensureMockState() {
   }
 }
 
+const normalizeProcessName = (name: string) =>
+  name === 'Unknown' ? '未知进程' : name
+
 export async function fetchTrafficStatsSnapshot(): Promise<TrafficStatsSnapshotDto> {
   if (isTauriEnv()) {
-    return getTrafficStatsSnapshot()
+    const raw = await getTrafficStatsSnapshot()
+    return {
+      ...raw,
+      samples: raw.samples.map((s) => ({
+        ...s,
+        processName: normalizeProcessName(s.processName),
+      })),
+    }
   }
 
   const state = ensureMockState()

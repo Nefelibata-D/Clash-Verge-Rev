@@ -118,6 +118,10 @@ struct WsConnectionMetadata {
     process: String,
     #[serde(default)]
     process_path: String,
+    #[serde(rename = "type", default)]
+    conn_type: String,
+    #[serde(rename = "sourceIP", default)]
+    source_ip: String,
 }
 
 static MANAGER: OnceLock<TrafficStatsManager> = OnceLock::new();
@@ -149,6 +153,15 @@ const fn align_to_hour(ts_ms: i64) -> i64 {
     ts_ms - ts_ms.rem_euclid(HOUR_MS)
 }
 
+fn is_loopback_ip(ip: &str) -> bool {
+    let trimmed = ip.trim();
+    trimmed.is_empty()
+        || trimmed == "127.0.0.1"
+        || trimmed == "::1"
+        || trimmed == "localhost"
+        || trimmed.starts_with("127.")
+}
+
 fn resolve_process_name(meta: &WsConnectionMetadata) -> String {
     let trimmed = meta.process.trim();
     if !trimmed.is_empty() {
@@ -163,7 +176,13 @@ fn resolve_process_name(meta: &WsConnectionMetadata) -> String {
     {
         return file_name.trim().to_owned();
     }
-    "Unknown".to_owned()
+    if meta.conn_type.eq_ignore_ascii_case("inner") {
+        return "内核内部".to_owned();
+    }
+    if !is_loopback_ip(&meta.source_ip) {
+        return "局域网/WSL".to_owned();
+    }
+    "未知进程".to_owned()
 }
 
 fn resolve_node_name(chains: &[String]) -> String {
@@ -503,6 +522,7 @@ mod tests {
             metadata: WsConnectionMetadata {
                 process: "chrome.exe".into(),
                 process_path: "C:\\chrome.exe".into(),
+                ..WsConnectionMetadata::default()
             },
         }];
         mgr.record_snapshot(&snap1, &mut prev, ts);
@@ -515,6 +535,7 @@ mod tests {
             metadata: WsConnectionMetadata {
                 process: "chrome.exe".into(),
                 process_path: "C:\\chrome.exe".into(),
+                ..WsConnectionMetadata::default()
             },
         }];
         mgr.record_snapshot(&snap2, &mut prev, ts + 1000);
@@ -538,6 +559,7 @@ mod tests {
             metadata: WsConnectionMetadata {
                 process: "chrome.exe".into(),
                 process_path: "C:\\chrome.exe".into(),
+                ..WsConnectionMetadata::default()
             },
         }];
         mgr.record_snapshot(&snap3, &mut prev, ts + 2000);
@@ -569,6 +591,7 @@ mod tests {
                 metadata: WsConnectionMetadata {
                     process: "Cursor.exe".into(),
                     process_path: String::new(),
+                    ..WsConnectionMetadata::default()
                 },
             }],
             &mut prev,

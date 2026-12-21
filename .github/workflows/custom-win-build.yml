@@ -70,6 +70,7 @@ jobs:
       - name: Upload Windows Installer
         uses: actions/upload-artifact@v7
         with:
+          archive: false
           name: clash-verge-windows-x64-nsis
           path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
           if-no-files-found: error

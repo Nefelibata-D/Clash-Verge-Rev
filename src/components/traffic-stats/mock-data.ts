@@ -224,6 +224,7 @@ export function aggregateTrafficStats(params: {
   samples: TrafficSample[]
   range: TrafficRange
   includeDirect: boolean
+  includeInner: boolean
   cycleRules: Record<string, NodeCycleRule>
   selectedNode: string | null
   selectedProcess: string | null
@@ -233,6 +234,7 @@ export function aggregateTrafficStats(params: {
     samples,
     range,
     includeDirect,
+    includeInner,
     cycleRules,
     selectedNode,
     selectedProcess,
@@ -252,9 +254,10 @@ export function aggregateTrafficStats(params: {
 
   const useCycleRange = range === 'cycle' && selectedNodeWin.cycleStartTs !== null
 
-  // Step 1: filter by includeDirect & time range (when useCycleRange, scope to selectedNode's cycle)
+  // Step 1: filter by includeDirect / includeInner & time range
   const rangeSamples = samples.filter((s) => {
     if (!includeDirect && s.nodeName === 'DIRECT') return false
+    if (!includeInner && s.processName === '内核内部') return false
     if (useCycleRange) {
       return s.nodeName === selectedNode && s.hourTs >= selectedNodeWin.cycleStartTs!
     }
@@ -328,6 +331,7 @@ export function aggregateTrafficStats(params: {
       const cycleTotal =
         win.cycleStartTs !== null
           ? samples.reduce((acc, s) => {
+              if (!includeInner && s.processName === '内核内部') return acc
               if (s.nodeName === nodeName && s.hourTs >= win.cycleStartTs!) {
                 return acc + s.upload + s.download
               }

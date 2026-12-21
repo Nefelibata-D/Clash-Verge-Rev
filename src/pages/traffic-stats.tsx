@@ -76,6 +76,7 @@ const TrafficStatsPage = () => {
 
   const [range, setRange] = useState<TrafficRange>('7d')
   const [includeDirect, setIncludeDirect] = useState(false)
+  const [includeInner, setIncludeInner] = useState(false)
   const [activeTab, setActiveTab] = useState<BreakdownTab>('nodes')
   const [searchText, setSearchText] = useState('')
   const [expandedKey, setExpandedKey] = useState<string | null>(null)
@@ -122,10 +123,11 @@ const TrafficStatsPage = () => {
     const names = new Set<string>()
     for (const s of samples) {
       if (!includeDirect && s.nodeName === 'DIRECT') continue
+      if (!includeInner && s.processName === '内核内部') continue
       names.add(s.nodeName)
     }
     return Array.from(names)
-  }, [samples, includeDirect])
+  }, [samples, includeDirect, includeInner])
 
   const stats = useMemo(
     () =>
@@ -133,6 +135,7 @@ const TrafficStatsPage = () => {
         samples,
         range: effectiveRange,
         includeDirect,
+        includeInner,
         cycleRules,
         selectedNode,
         selectedProcess,
@@ -141,6 +144,7 @@ const TrafficStatsPage = () => {
       samples,
       effectiveRange,
       includeDirect,
+      includeInner,
       cycleRules,
       selectedNode,
       selectedProcess,
@@ -263,6 +267,21 @@ const TrafficStatsPage = () => {
             }
             sx={{ m: 0 }}
           />
+          <FormControlLabel
+            control={
+              <Switch
+                size="small"
+                checked={includeInner}
+                onChange={(_, checked) => setIncludeInner(checked)}
+              />
+            }
+            label={
+              <Typography sx={{ fontSize: 13, whiteSpace: 'nowrap' }}>
+                包含内核
+              </Typography>
+            }
+            sx={{ m: 0 }}
+          />
           <Box
             sx={{
               display: 'inline-flex',
@@ -346,7 +365,7 @@ const TrafficStatsPage = () => {
           </Tooltip>
         </Box>
       }
-      contentStyle={{ padding: '16px 20px 24px' }}
+      contentStyle={{ padding: '12px 10px 24px', boxSizing: 'border-box' }}
     >
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
         {/* Summary KPI cards */}
@@ -756,9 +775,20 @@ const TrafficStatsPage = () => {
                                   flexShrink: 0,
                                 }}
                               />
-                              <Typography sx={{ fontSize: 14, fontWeight: 600 }}>
-                                {row.nodeName}
-                              </Typography>
+                              <Tooltip title={row.nodeName} placement="top-start">
+                                <Typography
+                                  sx={{
+                                    fontSize: 14,
+                                    fontWeight: 600,
+                                    maxWidth: 220,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {row.nodeName}
+                                </Typography>
+                              </Tooltip>
                               {row.isDirect && (
                                 <Chip
                                   size="small"
@@ -1182,8 +1212,17 @@ const TrafficStatsPage = () => {
                                   sx={{ fontSize: 18, color: mutedText }}
                                 />
                               )}
-                              <Tooltip title={row.processPath} placement="top-start">
-                                <Typography sx={{ fontSize: 14, fontWeight: 600 }}>
+                              <Tooltip title={row.processPath || row.processName} placement="top-start">
+                                <Typography
+                                  sx={{
+                                    fontSize: 14,
+                                    fontWeight: 600,
+                                    maxWidth: 220,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
                                   {row.processName}
                                 </Typography>
                               </Tooltip>
