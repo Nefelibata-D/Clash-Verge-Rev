@@ -57,6 +57,7 @@ jobs:
           pnpm typecheck
           pnpm lint
           pnpm arch:check
+          pnpm web:build
           cargo test --manifest-path src-tauri/Cargo.toml --lib core::traffic_stats::tests -- --nocapture
 
       - name: Build Windows NSIS installer
