@@ -63,7 +63,9 @@ jobs:
       - name: Build Windows NSIS installer
         env:
           NODE_OPTIONS: '--max-old-space-size=4096'
-        run: pnpm tauri build --target x86_64-pc-windows-msvc -b nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+        run: |
+          Set-Content -Path tauri.nosign.json -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding UTF8
+          pnpm tauri build --target x86_64-pc-windows-msvc -b nsis --config tauri.nosign.json
 
       - name: Upload Windows Installer
         uses: actions/upload-artifact@v7
