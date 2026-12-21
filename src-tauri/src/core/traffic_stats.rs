@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,8 @@ use tauri_plugin_mihomo::models::WsConnectionId;
 use tokio::sync::mpsc;
 
 const TRAFFIC_STATS_FILENAME: &str = "traffic_stats.json";
+const NODE_RESET_DAYS_COMMENT_PREFIX: &str = "# x-node-reset-days:";
+const HEADER_SCAN_MAX_LINES: usize = 20;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(300);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const STALE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -194,6 +197,49 @@ fn resolve_node_name(chains: &[String]) -> String {
         .to_owned()
 }
 
+fn parse_node_reset_days_header<R: std::io::BufRead>(reader: R) -> HashMap<String, u32> {
+    for line in reader.lines().take(HEADER_SCAN_MAX_LINES).map_while(Result::ok) {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        let Some(rest) = trimmed
+            .strip_prefix(NODE_RESET_DAYS_COMMENT_PREFIX)
+            .or_else(|| {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with(NODE_RESET_DAYS_COMMENT_PREFIX) {
+                    Some(&trimmed[NODE_RESET_DAYS_COMMENT_PREFIX.len()..])
+                } else {
+                    None
+                }
+            })
+        else {
+            continue;
+        };
+
+        if let Ok(parsed) = serde_json::from_str::<HashMap<String, u32>>(rest.trim()) {
+            return parsed
+                .into_iter()
+                .filter_map(|(name, day)| {
+                    let key = name.trim();
+                    if key.is_empty() || day == 0 {
+                        return None;
+                    }
+                    Some((key.to_owned(), day.min(28)))
+                })
+                .collect();
+        }
+    }
+    HashMap::new()
+}
+
+fn read_subscription_reset_days(profile_path: Option<&Path>) -> HashMap<String, u32> {
+    let Some(path) = profile_path else {
+        return HashMap::new();
+    };
+    let Ok(file) = fs::File::open(path) else {
+        return HashMap::new();
+    };
+    parse_node_reset_days_header(BufReader::new(file))
+}
+
 fn load_from_disk(path: &Path) -> Result<StoreState> {
     if !path.exists() {
         return Ok(StoreState::default());
@@ -321,7 +367,7 @@ impl TrafficStatsManager {
         }
     }
 
-    fn snapshot(&self) -> TrafficStatsSnapshot {
+    fn snapshot_with_defaults(&self, subscription_defaults: HashMap<String, u32>) -> TrafficStatsSnapshot {
         let state = self.state.read();
         let samples = state
             .buckets
@@ -336,15 +382,19 @@ impl TrafficStatsManager {
             })
             .collect();
 
-        let cycle_rules = state
-            .cycle_rules
-            .iter()
-            .map(|(node_name, &day)| NodeCycleRuleDto {
-                node_name: node_name.clone(),
+        let mut merged_rules = subscription_defaults;
+        for (node_name, &day) in &state.cycle_rules {
+            merged_rules.insert(node_name.clone(), day);
+        }
+        drop(state);
+
+        let cycle_rules = merged_rules
+            .into_iter()
+            .map(|(node_name, day)| NodeCycleRuleDto {
+                node_name,
                 reset_day: Some(day),
             })
             .collect();
-        drop(state);
 
         TrafficStatsSnapshot { samples, cycle_rules }
     }
@@ -406,8 +456,24 @@ pub fn flush_on_exit() {
     }
 }
 
-pub fn get_snapshot() -> TrafficStatsSnapshot {
-    manager().snapshot()
+pub async fn get_snapshot() -> TrafficStatsSnapshot {
+    let profiles = crate::config::Config::profiles().await.data_arc();
+    let profile_path = profiles
+        .current
+        .as_ref()
+        .and_then(|current| {
+            profiles
+                .items
+                .as_ref()?
+                .iter()
+                .find(|item| item.uid.as_ref() == Some(current))
+        })
+        .and_then(|item| item.file.as_deref())
+        .and_then(|file| dirs::app_profiles_dir().ok().map(|dir| dir.join(file)));
+    drop(profiles);
+
+    let defaults = read_subscription_reset_days(profile_path.as_deref());
+    manager().snapshot_with_defaults(defaults)
 }
 
 pub fn save_node_cycle_rule(node_name: String, reset_day: Option<u32>) -> Result<()> {
@@ -540,7 +606,7 @@ mod tests {
         }];
         mgr.record_snapshot(&snap2, &mut prev, ts + 1000);
 
-        let view = mgr.snapshot();
+        let view = mgr.snapshot_with_defaults(HashMap::new());
         assert_eq!(view.samples.len(), 1);
         assert_eq!(view.samples[0].node_name, "HK-01");
         assert_eq!(view.samples[0].process_name, "chrome.exe");
@@ -549,7 +615,7 @@ mod tests {
 
         // Clearing records should not double-count already-transferred bytes on next tick
         mgr.clear_records(false);
-        assert!(mgr.snapshot().samples.is_empty());
+        assert!(mgr.snapshot_with_defaults(HashMap::new()).samples.is_empty());
 
         let snap3 = vec![WsConnectionItem {
             id: "c1".into(),
@@ -564,7 +630,7 @@ mod tests {
         }];
         mgr.record_snapshot(&snap3, &mut prev, ts + 2000);
 
-        let view_after = mgr.snapshot();
+        let view_after = mgr.snapshot_with_defaults(HashMap::new());
         assert_eq!(view_after.samples.len(), 1);
         assert_eq!(view_after.samples[0].upload as u64, 60);
         assert_eq!(view_after.samples[0].download as u64, 100);
@@ -604,5 +670,29 @@ mod tests {
         assert_eq!(reloaded.cycle_rules.get("JP-02").copied(), Some(15));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_subscription_reset_days_and_respects_manual_override() {
+        let yaml = "# x-node-reset-days: {\"JP-Reality-dzc\":15,\"US-Reality\":31}\nport: 7890\n";
+        let parsed = super::parse_node_reset_days_header(yaml.as_bytes());
+        assert_eq!(parsed.get("JP-Reality-dzc").copied(), Some(15));
+        assert_eq!(parsed.get("US-Reality").copied(), Some(28));
+
+        let mgr = TrafficStatsManager {
+            state: RwLock::new(StoreState::default()),
+            file_path: None,
+            started: AtomicBool::new(false),
+        };
+        mgr.save_cycle_rule("JP-Reality-dzc".into(), Some(5)).unwrap();
+
+        let snap = mgr.snapshot_with_defaults(parsed);
+        let map: HashMap<String, Option<u32>> = snap
+            .cycle_rules
+            .into_iter()
+            .map(|r| (r.node_name, r.reset_day))
+            .collect();
+        assert_eq!(map.get("JP-Reality-dzc").copied().flatten(), Some(5));
+        assert_eq!(map.get("US-Reality").copied().flatten(), Some(28));
     }
 }

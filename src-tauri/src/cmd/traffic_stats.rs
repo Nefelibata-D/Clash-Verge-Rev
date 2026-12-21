@@ -3,8 +3,8 @@ use crate::core::traffic_stats::{self, TrafficStatsSnapshot};
 
 #[tauri::command]
 #[specta::specta]
-pub fn get_traffic_stats_snapshot() -> CmdResult<TrafficStatsSnapshot> {
-    Ok(traffic_stats::get_snapshot())
+pub async fn get_traffic_stats_snapshot() -> CmdResult<TrafficStatsSnapshot> {
+    Ok(traffic_stats::get_snapshot().await)
 }
 
 #[tauri::command]
