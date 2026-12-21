@@ -40,12 +40,17 @@ export const INITIAL_NODE_CYCLE_RULES: Record<string, NodeCycleRule> = {
   },
 }
 
+export const INITIAL_CHAINED_NODES: Record<string, string> = {
+  cliproxy: '主力均衡组',
+}
+
 const MOCK_NODES = [
   { name: '香港 01 IPLC', weight: 1.45 },
   { name: '日本 东京 02', weight: 1.05 },
   { name: '新加坡 03', weight: 0.72 },
   { name: '美国 洛杉矶 01', weight: 0.64 },
   { name: '台湾 台北 01', weight: 0.36 },
+  { name: 'cliproxy', weight: 0.85 },
   { name: 'DIRECT', weight: 1.25 },
 ]
 
@@ -226,6 +231,7 @@ export function aggregateTrafficStats(params: {
   includeDirect: boolean
   includeInner: boolean
   cycleRules: Record<string, NodeCycleRule>
+  chainedNodes?: Record<string, string>
   selectedNode: string | null
   selectedProcess: string | null
   nowTs?: number
@@ -236,6 +242,7 @@ export function aggregateTrafficStats(params: {
     includeDirect,
     includeInner,
     cycleRules,
+    chainedNodes = {},
     selectedNode,
     selectedProcess,
     nowTs = Date.now(),
@@ -249,7 +256,7 @@ export function aggregateTrafficStats(params: {
   const selectedNodeRule = selectedNode ? cycleRules[selectedNode] : null
   const selectedNodeWin =
     range === 'cycle' && selectedNode
-      ? computeCycleWindow(selectedNodeRule?.resetDay ?? null, nowTs)
+      ? computeCycleWindow(selectedNodeRule?.resetDay ?? 1, nowTs)
       : { cycleStartTs: null, nextResetTs: null, daysRemaining: null }
 
   const useCycleRange = range === 'cycle' && selectedNodeWin.cycleStartTs !== null
@@ -327,7 +334,7 @@ export function aggregateTrafficStats(params: {
         nodeName,
         resetDay: null,
       }
-      const win = computeCycleWindow(rule.resetDay, nowTs)
+      const win = computeCycleWindow(rule.resetDay ?? 1, nowTs)
       const cycleTotal =
         win.cycleStartTs !== null
           ? samples.reduce((acc, s) => {
@@ -354,6 +361,7 @@ export function aggregateTrafficStats(params: {
       return {
         nodeName,
         isDirect: nodeName === 'DIRECT',
+        chainedViaGroup: chainedNodes[nodeName] ?? null,
         upload: item.upload,
         download: item.download,
         total,

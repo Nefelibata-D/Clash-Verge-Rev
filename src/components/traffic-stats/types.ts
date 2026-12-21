@@ -35,9 +35,15 @@ export interface SubShareItem {
   ratio: number
 }
 
+export interface ChainedNodeInfo {
+  nodeName: string
+  viaGroup: string
+}
+
 export interface NodeStatRow {
   nodeName: string
   isDirect: boolean
+  chainedViaGroup: string | null
   upload: number
   download: number
   total: number

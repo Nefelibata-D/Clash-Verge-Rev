@@ -4,12 +4,17 @@ import {
   saveTrafficNodeCycleRuleCmd,
 } from '@/services/cmds'
 
-import { INITIAL_NODE_CYCLE_RULES, generateMockSamples } from './mock-data'
-import type { NodeCycleRule, TrafficSample } from './types'
+import {
+  INITIAL_CHAINED_NODES,
+  INITIAL_NODE_CYCLE_RULES,
+  generateMockSamples,
+} from './mock-data'
+import type { ChainedNodeInfo, NodeCycleRule, TrafficSample } from './types'
 
 export interface TrafficStatsSnapshotDto {
   samples: TrafficSample[]
   cycleRules: NodeCycleRule[]
+  chainedNodes: ChainedNodeInfo[]
 }
 
 const isTauriEnv = () =>
@@ -43,6 +48,7 @@ export async function fetchTrafficStatsSnapshot(): Promise<TrafficStatsSnapshotD
         ...s,
         processName: normalizeProcessName(s.processName),
       })),
+      chainedNodes: raw.chainedNodes ?? [],
     }
   }
 
@@ -50,6 +56,9 @@ export async function fetchTrafficStatsSnapshot(): Promise<TrafficStatsSnapshotD
   return {
     samples: state.samples,
     cycleRules: Object.values(state.cycleRules),
+    chainedNodes: Object.entries(INITIAL_CHAINED_NODES).map(
+      ([nodeName, viaGroup]) => ({ nodeName, viaGroup }),
+    ),
   }
 }
 

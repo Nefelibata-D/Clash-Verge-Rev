@@ -66,7 +66,7 @@ export const CycleDialog = ({ open, rule, onClose, onSave }: CycleDialogProps) =
               fontVariantNumeric: 'tabular-nums',
             }}
           >
-            {resetDay ? `每月 ${resetDay} 日` : '未设置'}
+            {resetDay ? `每月 ${resetDay} 日` : '默认每月 1 日'}
           </Typography>
         </Box>
 
@@ -119,7 +119,7 @@ export const CycleDialog = ({ open, rule, onClose, onSave }: CycleDialogProps) =
           disabled={resetDay === null}
           sx={{ fontSize: 13 }}
         >
-          清除设置
+          恢复默认
         </Button>
         <Box sx={{ display: 'flex', gap: 1 }}>
           <Button onClick={onClose} color="inherit" sx={{ fontSize: 13 }}>

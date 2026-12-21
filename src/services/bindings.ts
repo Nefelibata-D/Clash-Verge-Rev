@@ -210,9 +210,15 @@ export type TrafficSampleDto = {
   download: number
 }
 
+export type ChainedNodeDto = {
+  nodeName: string
+  viaGroup: string
+}
+
 export type TrafficStatsSnapshot = {
   samples: TrafficSampleDto[]
   cycleRules: NodeCycleRuleDto[]
+  chainedNodes: ChainedNodeDto[]
 }
 
 export type AutoProxy = {

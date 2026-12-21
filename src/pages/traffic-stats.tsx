@@ -85,6 +85,7 @@ const TrafficStatsPage = () => {
   const [showAllProcesses, setShowAllProcesses] = useState(false)
   const [samples, setSamples] = useState<TrafficSample[]>([])
   const [cycleRules, setCycleRules] = useState<Record<string, NodeCycleRule>>({})
+  const [chainedNodes, setChainedNodes] = useState<Record<string, string>>({})
   const [editingRule, setEditingRule] = useState<NodeCycleRule | null>(null)
   const [clearDialogOpen, setClearDialogOpen] = useState(false)
   const [clearCycleRulesChecked, setClearCycleRulesChecked] = useState(false)
@@ -99,6 +100,11 @@ const TrafficStatsPage = () => {
         nextRules[rule.nodeName] = rule
       }
       setCycleRules(nextRules)
+      const nextChained: Record<string, string> = {}
+      for (const item of snapshot.chainedNodes) {
+        nextChained[item.nodeName] = item.viaGroup
+      }
+      setChainedNodes(nextChained)
     } catch (err) {
       console.error('[traffic-stats] load snapshot failed:', err)
     }
@@ -112,9 +118,7 @@ const TrafficStatsPage = () => {
     return () => window.clearInterval(timer)
   }, [loadSnapshot])
 
-  const canUseCycleRange = Boolean(
-    selectedNode && cycleRules[selectedNode]?.resetDay,
-  )
+  const canUseCycleRange = Boolean(selectedNode)
 
   const effectiveRange: TrafficRange =
     range === 'cycle' && !canUseCycleRange ? '7d' : range
@@ -137,6 +141,7 @@ const TrafficStatsPage = () => {
         includeDirect,
         includeInner,
         cycleRules,
+        chainedNodes,
         selectedNode,
         selectedProcess,
       }),
@@ -146,6 +151,7 @@ const TrafficStatsPage = () => {
       includeDirect,
       includeInner,
       cycleRules,
+      chainedNodes,
       selectedNode,
       selectedProcess,
     ],
@@ -155,17 +161,11 @@ const TrafficStatsPage = () => {
     setSelectedNode(nodeName)
     if (!nodeName) {
       if (range === 'cycle') setRange('7d')
-    } else {
-      const hasCycle = Boolean(cycleRules[nodeName]?.resetDay)
-      if (!hasCycle && range === 'cycle') {
-        setRange('7d')
-      }
-      if (scroll) {
-        trendCardRef.current?.scrollIntoView({
-          behavior: 'smooth',
-          block: 'nearest',
-        })
-      }
+    } else if (scroll) {
+      trendCardRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'nearest',
+      })
     }
   }
 
@@ -342,10 +342,7 @@ const TrafficStatsPage = () => {
                 </Box>
               )
               return isCycleDisabled ? (
-                <Tooltip
-                  key={opt.value}
-                  title="先在下方或趋势图中选择已设置重置日的节点"
-                >
+                <Tooltip key={opt.value} title="先选择节点后可按周期查看">
                   <span style={{ display: 'inline-flex' }}>{btn}</span>
                 </Tooltip>
               ) : (
@@ -589,6 +586,7 @@ const TrafficStatsPage = () => {
             border: `1px solid ${borderColor}`,
             borderRadius: '10px',
             overflow: 'hidden',
+            minHeight: 340,
           }}
         >
           {/* Tabs + search toolbar */}
@@ -724,7 +722,7 @@ const TrafficStatsPage = () => {
                       <TableCell
                         colSpan={5}
                         align="center"
-                        sx={{ py: 4, color: mutedText, fontSize: 13 }}
+                        sx={{ py: 6, color: mutedText, fontSize: 13 }}
                       >
                         暂无流量记录
                       </TableCell>
@@ -797,6 +795,19 @@ const TrafficStatsPage = () => {
                                   sx={{ height: 22, fontSize: 13 }}
                                 />
                               )}
+                              {row.chainedViaGroup && (
+                                <Chip
+                                  size="small"
+                                  label="链式"
+                                  variant="outlined"
+                                  sx={{
+                                    height: 22,
+                                    fontSize: 13,
+                                    color: '#8B5CF6',
+                                    borderColor: alpha('#8B5CF6', 0.4),
+                                  }}
+                                />
+                              )}
                             </Box>
                           </TableCell>
 
@@ -806,8 +817,8 @@ const TrafficStatsPage = () => {
                                 display: 'flex',
                                 flexDirection: 'column',
                                 gap: 0.75,
-                                minWidth: 180,
-                                maxWidth: 240,
+                                minWidth: 200,
+                                maxWidth: 300,
                               }}
                             >
                               <Box
@@ -848,9 +859,7 @@ const TrafficStatsPage = () => {
                                   <Typography
                                     sx={{ fontSize: 13, whiteSpace: 'nowrap' }}
                                   >
-                                    {row.cycleRule.resetDay
-                                      ? `每月 ${row.cycleRule.resetDay} 日重置`
-                                      : '设置重置日'}
+                                    每月 {row.cycleRule.resetDay ?? 1} 日重置
                                   </Typography>
                                 </Box>
 

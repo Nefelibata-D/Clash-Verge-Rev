@@ -47,9 +47,17 @@ pub struct NodeCycleRuleDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
+pub struct ChainedNodeDto {
+    pub node_name: String,
+    pub via_group: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
 pub struct TrafficStatsSnapshot {
     pub samples: Vec<TrafficSampleDto>,
     pub cycle_rules: Vec<NodeCycleRuleDto>,
+    pub chained_nodes: Vec<ChainedNodeDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -246,6 +254,7 @@ fn read_subscription_reset_days(profile_path: Option<&Path>) -> HashMap<String, 
 struct NodeTopology {
     dialer_proxy: HashMap<String, String>,
     group_now: HashMap<String, String>,
+    group_names: HashSet<String>,
 }
 
 impl NodeTopology {
@@ -268,7 +277,42 @@ impl NodeTopology {
             break;
         }
 
+        // If the chain terminates at a proxy group with no single `now` (e.g. load-balance),
+        // keep the original chained node name instead of attributing traffic to a group name.
+        if current != raw_node && self.group_names.contains(current) {
+            return raw_node.to_owned();
+        }
+
         current.to_owned()
+    }
+
+    fn unresolved_chained_groups(&self) -> Vec<ChainedNodeDto> {
+        let mut result = Vec::new();
+        for node_name in self.dialer_proxy.keys() {
+            let mut current = node_name.as_str();
+            let mut visited: HashSet<&str> = HashSet::new();
+            for _ in 0..MAX_NODE_RESOLVE_HOPS {
+                if !visited.insert(current) {
+                    break;
+                }
+                if let Some(next) = self.dialer_proxy.get(current) {
+                    current = next.as_str();
+                    continue;
+                }
+                if let Some(next) = self.group_now.get(current) {
+                    current = next.as_str();
+                    continue;
+                }
+                break;
+            }
+            if current != node_name.as_str() && self.group_names.contains(current) {
+                result.push(ChainedNodeDto {
+                    node_name: node_name.clone(),
+                    via_group: current.to_owned(),
+                });
+            }
+        }
+        result
     }
 }
 
@@ -326,24 +370,27 @@ async fn load_node_topology() -> NodeTopology {
         None => HashMap::new(),
     };
 
-    let group_now = match handle::Handle::mihomo().get_proxies().await {
-        Ok(proxies) => proxies
-            .proxies
-            .into_iter()
-            .filter_map(|(name, proxy)| {
-                let now = proxy.now?.trim().to_owned();
-                if now.is_empty() {
-                    return None;
+    let (group_now, group_names) = match handle::Handle::mihomo().get_proxies().await {
+        Ok(proxies) => {
+            let mut now_map = HashMap::new();
+            let mut groups = HashSet::new();
+            for (name, proxy) in proxies.proxies {
+                if proxy.all.as_ref().is_some_and(|all| !all.is_empty()) {
+                    groups.insert(name.clone());
                 }
-                Some((name, now))
-            })
-            .collect(),
-        Err(_) => HashMap::new(),
+                if let Some(now) = proxy.now.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
+                    now_map.insert(name, now);
+                }
+            }
+            (now_map, groups)
+        }
+        Err(_) => (HashMap::new(), HashSet::new()),
     };
 
     NodeTopology {
         dialer_proxy,
         group_now,
+        group_names,
     }
 }
 
@@ -481,7 +528,11 @@ impl TrafficStatsManager {
         }
     }
 
-    fn snapshot_with_defaults(&self, subscription_defaults: HashMap<String, u32>) -> TrafficStatsSnapshot {
+    fn snapshot_with_defaults(
+        &self,
+        subscription_defaults: HashMap<String, u32>,
+        chained_nodes: Vec<ChainedNodeDto>,
+    ) -> TrafficStatsSnapshot {
         let state = self.state.read();
         let samples = state
             .buckets
@@ -510,7 +561,11 @@ impl TrafficStatsManager {
             })
             .collect();
 
-        TrafficStatsSnapshot { samples, cycle_rules }
+        TrafficStatsSnapshot {
+            samples,
+            cycle_rules,
+            chained_nodes,
+        }
     }
 
     fn save_cycle_rule(&self, node_name: String, reset_day: Option<u32>) -> Result<()> {
@@ -573,7 +628,9 @@ pub fn flush_on_exit() {
 pub async fn get_snapshot() -> TrafficStatsSnapshot {
     let profile_path = resolve_current_profile_path().await;
     let defaults = read_subscription_reset_days(profile_path.as_deref());
-    manager().snapshot_with_defaults(defaults)
+    let topology = load_node_topology().await;
+    let chained_nodes = topology.unresolved_chained_groups();
+    manager().snapshot_with_defaults(defaults, chained_nodes)
 }
 
 pub fn save_node_cycle_rule(node_name: String, reset_day: Option<u32>) -> Result<()> {
@@ -716,7 +773,7 @@ mod tests {
         }];
         mgr.record_snapshot(&snap2, &mut prev, &topology, ts + 1000);
 
-        let view = mgr.snapshot_with_defaults(HashMap::new());
+        let view = mgr.snapshot_with_defaults(HashMap::new(), Vec::new());
         assert_eq!(view.samples.len(), 1);
         assert_eq!(view.samples[0].node_name, "HK-01");
         assert_eq!(view.samples[0].process_name, "chrome.exe");
@@ -725,7 +782,7 @@ mod tests {
 
         // Clearing records should not double-count already-transferred bytes on next tick
         mgr.clear_records(false);
-        assert!(mgr.snapshot_with_defaults(HashMap::new()).samples.is_empty());
+        assert!(mgr.snapshot_with_defaults(HashMap::new(), Vec::new()).samples.is_empty());
 
         let snap3 = vec![WsConnectionItem {
             id: "c1".into(),
@@ -740,7 +797,7 @@ mod tests {
         }];
         mgr.record_snapshot(&snap3, &mut prev, &topology, ts + 2000);
 
-        let view_after = mgr.snapshot_with_defaults(HashMap::new());
+        let view_after = mgr.snapshot_with_defaults(HashMap::new(), Vec::new());
         assert_eq!(view_after.samples.len(), 1);
         assert_eq!(view_after.samples[0].upload as u64, 60);
         assert_eq!(view_after.samples[0].download as u64, 100);
@@ -798,7 +855,7 @@ mod tests {
         };
         mgr.save_cycle_rule("JP-Reality-dzc".into(), Some(5)).unwrap();
 
-        let snap = mgr.snapshot_with_defaults(parsed);
+        let snap = mgr.snapshot_with_defaults(parsed, Vec::new());
         let map: HashMap<String, Option<u32>> = snap
             .cycle_rules
             .into_iter()
@@ -815,6 +872,9 @@ proxies:
   - name: cliproxy
     type: socks5
     dialer-proxy: JP-Group
+  - name: lb-chain
+    type: socks5
+    dialer-proxy: LB-Group
   - name: JP-Cloudflare
     type: vless
   - name: loop-a
@@ -827,13 +887,22 @@ proxies:
         let dialer_proxy = parse_dialer_proxy_map(yaml);
         let mut group_now = HashMap::new();
         group_now.insert("JP-Group".to_owned(), "JP-Cloudflare".to_owned());
+        let mut group_names = std::collections::HashSet::new();
+        group_names.insert("JP-Group".to_owned());
+        group_names.insert("LB-Group".to_owned());
 
         let topology = NodeTopology {
             dialer_proxy,
             group_now,
+            group_names,
         };
         assert_eq!(topology.resolve("cliproxy"), "JP-Cloudflare");
+        assert_eq!(topology.resolve("lb-chain"), "lb-chain");
         assert_eq!(topology.resolve("JP-Cloudflare"), "JP-Cloudflare");
+        let unresolved = topology.unresolved_chained_groups();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].node_name, "lb-chain");
+        assert_eq!(unresolved[0].via_group, "LB-Group");
         // Cycle guard should terminate cleanly without infinite loop
         let resolved_loop = topology.resolve("loop-a");
         assert!(resolved_loop == "loop-a" || resolved_loop == "loop-b");
