@@ -83,6 +83,7 @@ async fn resolve_setup() {
     let _ = futures::join!(
         async {
             let _ = core_init.await;
+            crate::core::traffic_stats::start();
             init_silent_updater().await;
         },
         init_tray(),
